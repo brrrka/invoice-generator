@@ -491,36 +491,96 @@ const InvoiceGenerator = () => {
         }
       });
 
-      // Temporarily remove shadow for clean capture
-      const originalBoxShadow = invoiceRef.current.style.boxShadow;
-      invoiceRef.current.style.boxShadow = 'none';
+      const element = invoiceRef.current;
 
-      // Capture the invoice element as JPEG with compression
-      const dataUrl = await toPng(invoiceRef.current, {
+      // Store original inline styles
+      const originalStyle = element.getAttribute('style') || '';
+
+      // A4 dimensions at 96 DPI: 794px x 1123px
+      // Using fixed pixel dimensions for absolute consistency
+      const fixedWidth = 794;
+
+      // Apply aggressive inline styles that override Tailwind classes
+      element.setAttribute('style', `
+        box-shadow: none !important;
+        width: ${fixedWidth}px !important;
+        max-width: ${fixedWidth}px !important;
+        min-width: ${fixedWidth}px !important;
+        height: auto !important;
+        min-height: auto !important;
+        max-height: none !important;
+        overflow: visible !important;
+        position: relative !important;
+        transform: scale(1) !important;
+        padding: 48px !important;
+        margin: 0 !important;
+      `);
+
+      // Force reflow
+      element.offsetHeight;
+
+      // Wait for layout to stabilize
+      await new Promise(resolve => setTimeout(resolve, 300));
+
+      // Capture with fixed dimensions
+      const dataUrl = await toPng(element, {
         quality: 1,
-        pixelRatio: 3,
+        pixelRatio: 2,
         backgroundColor: '#ffffff',
+        width: fixedWidth,
+        cacheBust: true,
+        style: {
+          margin: '0',
+          padding: '48px',
+        }
       });
 
-      // Restore shadow
-      invoiceRef.current.style.boxShadow = originalBoxShadow;
+      // Restore original style
+      if (originalStyle) {
+        element.setAttribute('style', originalStyle);
+      } else {
+        element.removeAttribute('style');
+      }
 
-      // Create image to get dimensions
+      // Force reflow to restore layout
+      element.offsetHeight;
+
+      // Create PDF
+      const pdf = new jsPDF({
+        orientation: 'portrait',
+        unit: 'mm',
+        format: 'a4',
+        compress: true,
+      });
+
+      const pdfWidth = pdf.internal.pageSize.getWidth();
+      const pdfHeight = pdf.internal.pageSize.getHeight();
+
+      // Load image
       const img = new Image();
       img.src = dataUrl;
       await new Promise((resolve) => {
         img.onload = resolve;
       });
 
-      // Calculate dimensions for A4 size
-      const imgWidth = 210; // A4 width in mm
-      const imgHeight = (img.height * imgWidth) / img.width;
+      // Calculate dimensions maintaining aspect ratio
+      const imgRatio = img.width / img.height;
+      let finalWidth = pdfWidth;
+      let finalHeight = pdfWidth / imgRatio;
 
-      // Create PDF with JPEG compression
-      const pdf = new jsPDF('p', 'mm', 'a4');
-      pdf.addImage(dataUrl, 'JPEG', 0, 0, imgWidth, imgHeight, undefined, 'SLOW');
+      // If too tall, scale to fit height
+      if (finalHeight > pdfHeight) {
+        finalHeight = pdfHeight;
+        finalWidth = pdfHeight * imgRatio;
+      }
 
-      // Save with invoice number as filename
+      // Center horizontally
+      const xOffset = (pdfWidth - finalWidth) / 2;
+
+      // Add to PDF
+      pdf.addImage(dataUrl, 'PNG', xOffset, 0, finalWidth, finalHeight, undefined, 'FAST');
+
+      // Save
       const filename = `${invoiceData.number.replace(/\//g, '-')}.pdf`;
       pdf.save(filename);
 
