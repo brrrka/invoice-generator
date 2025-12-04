@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Plus, Trash2, Printer, Save, RefreshCw, CheckCircle, XCircle, LogIn, LogOut, History, FileText, LayoutTemplate, Search, Filter, Settings, X, Edit, Check, Download } from 'lucide-react';
+import { Plus, Trash2, Printer, Save, RefreshCw, CheckCircle, XCircle, LogIn, LogOut, History, FileText, LayoutTemplate, Search, Filter, Settings, X, Edit, Check, Download, Receipt } from 'lucide-react';
 import { auth, googleProvider, db } from './firebaseConfig';
 import { signInWithPopup, signOut, onAuthStateChanged } from 'firebase/auth';
 import { collection, addDoc, query, where, onSnapshot, Timestamp, deleteDoc, doc, setDoc, getDoc } from 'firebase/firestore';
@@ -10,16 +10,22 @@ import { toPng } from 'html-to-image';
 const InvoiceGenerator = () => {
   const [user, setUser] = useState(null);
   const [savedInvoices, setSavedInvoices] = useState([]);
+  const [savedReceipts, setSavedReceipts] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+
+  // Document Type Toggle
+  const [docType, setDocType] = useState('INVOICE'); // 'INVOICE' or 'RECEIPT'
 
   // Edit Mode State
   const [isEditMode, setIsEditMode] = useState(false);
   const [editingInvoiceId, setEditingInvoiceId] = useState(null);
+  const [editingReceiptId, setEditingReceiptId] = useState(null);
 
   // Search & Filter for History
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState('ALL');
+  const [historyTab, setHistoryTab] = useState('INVOICE'); // 'INVOICE' or 'RECEIPT'
 
   // --- State Form Invoice (Data Kosong/Default) ---
   const [invoiceData, setInvoiceData] = useState({
@@ -39,6 +45,8 @@ const InvoiceGenerator = () => {
     bankAccount: '1234567890',
     bankHolder: 'Berka Aldizar',
     notes: 'Terima kasih atas kerjasamanya.',
+    signatureName: 'Berka Aldizar', // Nama untuk tanda tangan nota
+    signatureImage: '', // URL foto tanda tangan
   });
 
   const [seller] = useState({
@@ -61,8 +69,24 @@ const InvoiceGenerator = () => {
     { id: 1, description: '', quantity: 1, price: 0 },
   ]);
 
-  // Ref for invoice container (for PDF export)
+  // --- State Form Receipt (Nota Penerimaan Uang) ---
+  const [receiptData, setReceiptData] = useState({
+    number: 'RCP/2025/001',
+    date: new Date().toISOString().slice(0, 10),
+    receivedFrom: '',
+    company: '',
+    amount: 0,
+    paymentMethod: 'CASH', // CASH, BANK_TRANSFER, CARD, etc.
+    referenceNumber: '', // Invoice number or other reference
+    description: '', // Payment description
+    notes: '',
+    terbilang: '', // Amount in words (optional)
+    showTerbilang: false, // Toggle to show terbilang
+  });
+
+  // Ref for invoice/receipt container (for PDF export)
   const invoiceRef = useRef(null);
+  const receiptRef = useRef(null);
 
   // --- Auto-generate next invoice number ---
   useEffect(() => {
@@ -90,6 +114,32 @@ const InvoiceGenerator = () => {
     }
   }, [savedInvoices]);
 
+  // --- Auto-generate next receipt number ---
+  useEffect(() => {
+    if (savedReceipts.length > 0) {
+      const currentYear = new Date().getFullYear();
+      const receiptNumbers = savedReceipts
+        .map(rcp => {
+          const match = rcp.number?.match(/RCP\/(\d{4})\/(\d+)/);
+          if (match) {
+            return { year: parseInt(match[1]), num: parseInt(match[2]) };
+          }
+          return null;
+        })
+        .filter(Boolean)
+        .filter(item => item.year === currentYear);
+
+      if (receiptNumbers.length > 0) {
+        const maxNum = Math.max(...receiptNumbers.map(item => item.num));
+        const nextNum = (maxNum + 1).toString().padStart(3, '0');
+        setReceiptData(prev => ({
+          ...prev,
+          number: `RCP/${currentYear}/${nextNum}`
+        }));
+      }
+    }
+  }, [savedReceipts]);
+
   // --- Load User Settings from Firestore ---
   useEffect(() => {
     if (user) {
@@ -112,12 +162,13 @@ const InvoiceGenerator = () => {
     const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       if (currentUser) {
-        const q = query(
+        // Listen to invoices
+        const qInvoices = query(
           collection(db, 'invoices'),
           where('uid', '==', currentUser.uid)
         );
 
-        const unsubscribeSnapshot = onSnapshot(q, (snapshot) => {
+        const unsubscribeInvoices = onSnapshot(qInvoices, (snapshot) => {
           const invoices = snapshot.docs.map(doc => ({
             id: doc.id,
             ...doc.data()
@@ -134,13 +185,39 @@ const InvoiceGenerator = () => {
           Swal.fire({
             icon: 'error',
             title: 'Error',
-            text: 'Error mengambil data: ' + error.message,
+            text: 'Error mengambil data invoice: ' + error.message,
           });
         });
 
-        return () => unsubscribeSnapshot();
+        // Listen to receipts
+        const qReceipts = query(
+          collection(db, 'receipts'),
+          where('uid', '==', currentUser.uid)
+        );
+
+        const unsubscribeReceipts = onSnapshot(qReceipts, (snapshot) => {
+          const receipts = snapshot.docs.map(doc => ({
+            id: doc.id,
+            ...doc.data()
+          }))
+          .sort((a, b) => {
+            // Sort by createdAt descending (newest first)
+            const timeA = a.createdAt?.toMillis() || 0;
+            const timeB = b.createdAt?.toMillis() || 0;
+            return timeB - timeA;
+          });
+          setSavedReceipts(receipts);
+        }, (error) => {
+          console.error("Error fetching receipts:", error);
+        });
+
+        return () => {
+          unsubscribeInvoices();
+          unsubscribeReceipts();
+        };
       } else {
         setSavedInvoices([]);
+        setSavedReceipts([]);
       }
     });
     return () => unsubscribeAuth();
@@ -345,6 +422,7 @@ const InvoiceGenerator = () => {
     if (result.isConfirmed) {
       setIsEditMode(false);
       setEditingInvoiceId(null);
+      setEditingReceiptId(null);
       // Don't reset form, just exit edit mode
     }
   };
@@ -468,6 +546,200 @@ const InvoiceGenerator = () => {
     }
   }
 
+  // --- Receipt Handlers ---
+  const handleSaveReceipt = async () => {
+    if (!user) {
+      Swal.fire({
+        icon: 'warning',
+        title: 'Belum Login',
+        text: 'Harap login terlebih dahulu untuk menyimpan nota.',
+      });
+      return;
+    }
+    setIsLoading(true);
+    try {
+      const payload = {
+        number: receiptData.number,
+        date: receiptData.date,
+        receivedFrom: receiptData.receivedFrom,
+        company: receiptData.company,
+        amount: receiptData.amount,
+        paymentMethod: receiptData.paymentMethod,
+        referenceNumber: receiptData.referenceNumber,
+        description: receiptData.description,
+        notes: receiptData.notes,
+        terbilang: receiptData.terbilang,
+        showTerbilang: receiptData.showTerbilang,
+        uid: user.uid,
+        createdAt: Timestamp.now()
+      };
+      await addDoc(collection(db, 'receipts'), payload);
+      Swal.fire({
+        icon: 'success',
+        title: 'Tersimpan!',
+        text: 'Nota penerimaan berhasil disimpan',
+        timer: 1500,
+        showConfirmButton: false,
+      });
+    } catch (error) {
+      console.error("Error saving receipt:", error);
+      Swal.fire({
+        icon: 'error',
+        title: 'Gagal Menyimpan',
+        text: error.message,
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const loadReceipt = (rcp) => {
+    setReceiptData({
+      number: rcp.number,
+      date: rcp.date,
+      receivedFrom: rcp.receivedFrom || '',
+      company: rcp.company || '',
+      amount: rcp.amount || 0,
+      paymentMethod: rcp.paymentMethod || 'CASH',
+      referenceNumber: rcp.referenceNumber || '',
+      description: rcp.description || '',
+      notes: rcp.notes || '',
+      terbilang: rcp.terbilang || '',
+      showTerbilang: rcp.showTerbilang || false,
+    });
+  };
+
+  const handleEditReceipt = (e, rcp) => {
+    e.stopPropagation();
+    loadReceipt(rcp);
+    setIsEditMode(true);
+    setEditingReceiptId(rcp.id);
+    setDocType('RECEIPT');
+  };
+
+  const handleSaveReceiptEdit = async () => {
+    if (!editingReceiptId) return;
+    setIsLoading(true);
+    try {
+      const payload = {
+        number: receiptData.number,
+        date: receiptData.date,
+        receivedFrom: receiptData.receivedFrom,
+        company: receiptData.company,
+        amount: receiptData.amount,
+        paymentMethod: receiptData.paymentMethod,
+        referenceNumber: receiptData.referenceNumber,
+        description: receiptData.description,
+        notes: receiptData.notes,
+        terbilang: receiptData.terbilang,
+        showTerbilang: receiptData.showTerbilang,
+        uid: user.uid,
+        updatedAt: Timestamp.now()
+      };
+
+      await setDoc(doc(db, 'receipts', editingReceiptId), payload, { merge: true });
+
+      Swal.fire({
+        icon: 'success',
+        title: 'Tersimpan!',
+        text: 'Perubahan nota berhasil disimpan',
+        timer: 1500,
+        showConfirmButton: false,
+      });
+
+      setIsEditMode(false);
+      setEditingReceiptId(null);
+    } catch (error) {
+      console.error("Error updating receipt:", error);
+      Swal.fire({
+        icon: 'error',
+        title: 'Gagal Menyimpan',
+        text: error.message,
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleDeleteReceipt = async (e, id) => {
+    e.stopPropagation();
+    const result = await Swal.fire({
+      title: 'Hapus Nota?',
+      text: 'Data yang dihapus tidak dapat dikembalikan',
+      icon: 'warning',
+      showCancelButton: true,
+      confirmButtonColor: '#ef4444',
+      cancelButtonColor: '#6b7280',
+      confirmButtonText: 'Ya, Hapus',
+      cancelButtonText: 'Batal',
+    });
+
+    if (result.isConfirmed) {
+      try {
+        await deleteDoc(doc(db, 'receipts', id));
+        Swal.fire({
+          icon: 'success',
+          title: 'Terhapus!',
+          text: 'Nota berhasil dihapus',
+          timer: 1500,
+          showConfirmButton: false,
+        });
+      } catch (error) {
+        Swal.fire({
+          icon: 'error',
+          title: 'Gagal Menghapus',
+          text: error.message,
+        });
+      }
+    }
+  };
+
+  const createReceiptFromInvoice = (inv) => {
+    const currentYear = new Date().getFullYear();
+    let nextReceiptNumber = `RCP/${currentYear}/001`;
+
+    if (savedReceipts.length > 0) {
+      const receiptNumbers = savedReceipts
+        .map(rcp => {
+          const match = rcp.number?.match(/RCP\/(\d{4})\/(\d+)/);
+          if (match) {
+            return { year: parseInt(match[1]), num: parseInt(match[2]) };
+          }
+          return null;
+        })
+        .filter(Boolean)
+        .filter(item => item.year === currentYear);
+
+      if (receiptNumbers.length > 0) {
+        const maxNum = Math.max(...receiptNumbers.map(item => item.num));
+        const nextNum = (maxNum + 1).toString().padStart(3, '0');
+        nextReceiptNumber = `RCP/${currentYear}/${nextNum}`;
+      }
+    }
+
+    setReceiptData({
+      number: nextReceiptNumber,
+      date: new Date().toISOString().slice(0, 10),
+      receivedFrom: inv.clientName || '',
+      company: inv.clientCompany || '',
+      amount: calculateInvoiceTotal(inv),
+      paymentMethod: 'BANK_TRANSFER',
+      referenceNumber: inv.number,
+      description: `Pembayaran invoice ${inv.number}`,
+      notes: '',
+      terbilang: '',
+      showTerbilang: false,
+    });
+    setDocType('RECEIPT');
+    setHistoryTab('RECEIPT');
+  };
+
+  const calculateInvoiceTotal = (inv) => {
+    const subtotal = (inv.items || []).reduce((acc, item) => acc + (item.quantity * item.price), 0);
+    const tax = subtotal * ((inv.taxRate || 0) / 100);
+    return subtotal + tax;
+  };
+
   // --- Helpers ---
   const formatRupiah = (number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(number);
   const calculateSubtotal = () => items.reduce((acc, item) => acc + (item.quantity * item.price), 0);
@@ -479,7 +751,10 @@ const InvoiceGenerator = () => {
   const deleteItem = (id) => setItems(items.filter(item => item.id !== id));
 
   const handleDownloadPDF = async () => {
-    if (!invoiceRef.current) return;
+    const element = docType === 'INVOICE' ? invoiceRef.current : receiptRef.current;
+    const docNumber = docType === 'INVOICE' ? invoiceData.number : receiptData.number;
+
+    if (!element) return;
 
     try {
       Swal.fire({
@@ -490,8 +765,6 @@ const InvoiceGenerator = () => {
           Swal.showLoading();
         }
       });
-
-      const element = invoiceRef.current;
 
       // Store original inline styles
       const originalStyle = element.getAttribute('style') || '';
@@ -581,7 +854,7 @@ const InvoiceGenerator = () => {
       pdf.addImage(dataUrl, 'PNG', xOffset, 0, finalWidth, finalHeight, undefined, 'FAST');
 
       // Save
-      const filename = `${invoiceData.number.replace(/\//g, '-')}.pdf`;
+      const filename = `${docNumber.replace(/\//g, '-')}.pdf`;
       pdf.save(filename);
 
       Swal.close();
@@ -615,6 +888,16 @@ const InvoiceGenerator = () => {
     return matchesSearch && matchesStatus;
   });
 
+  // Filter & Search receipts
+  const filteredReceipts = savedReceipts.filter(rcp => {
+    const matchesSearch =
+      (rcp.receivedFrom?.toLowerCase().includes(searchQuery.toLowerCase())) ||
+      (rcp.number?.toLowerCase().includes(searchQuery.toLowerCase())) ||
+      (rcp.referenceNumber?.toLowerCase().includes(searchQuery.toLowerCase()));
+
+    return matchesSearch;
+  });
+
   return (
     // Layout Utama: Desktop (Row, Full Height), Mobile (Column, Auto Height)
     <div className="flex flex-col md:flex-row min-h-screen md:h-screen bg-gray-100 font-sans text-gray-800 md:overflow-hidden">
@@ -628,10 +911,10 @@ const InvoiceGenerator = () => {
             <div className="text-center mb-2">
               <Edit className="w-12 h-12 text-blue-600 mx-auto mb-3" />
               <h3 className="text-base font-bold text-gray-800">Mode Edit</h3>
-              <p className="text-xs text-gray-600 mt-2">Sedang mengedit invoice</p>
+              <p className="text-xs text-gray-600 mt-2">Sedang mengedit {editingReceiptId ? 'nota' : 'invoice'}</p>
             </div>
             <button
-              onClick={handleSaveEdit}
+              onClick={editingReceiptId ? handleSaveReceiptEdit : handleSaveEdit}
               disabled={isLoading}
               className="w-full py-3 px-4 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-sm transition-colors flex items-center justify-center gap-2 shadow-lg"
             >
@@ -652,37 +935,65 @@ const InvoiceGenerator = () => {
       <div className="w-full md:w-[350px] bg-white border-r border-gray-200 flex flex-col h-auto md:h-full shadow-lg print:hidden z-20">
         
         {/* Header Editor */}
-        <div className="p-4 border-b border-gray-200 bg-gray-50 flex justify-between items-center shrink-0">
-          <h2 className="font-bold text-gray-800 flex items-center gap-2 text-sm">
-            <LayoutTemplate className="w-4 h-4 text-blue-600" />
-            Editor Invoice
-          </h2>
-          {!user ? (
-            <button onClick={handleLogin} className="text-[10px] bg-white border px-2 py-1 rounded shadow-sm hover:bg-gray-50 flex items-center gap-1">
-              <LogIn className="w-3 h-3" /> Login
+        <div className="p-4 border-b border-gray-200 bg-gray-50 shrink-0">
+          <div className="flex justify-between items-center mb-3">
+            <h2 className="font-bold text-gray-800 flex items-center gap-2 text-sm">
+              <LayoutTemplate className="w-4 h-4 text-blue-600" />
+              Editor Dokumen
+            </h2>
+            {!user ? (
+              <button onClick={handleLogin} className="text-[10px] bg-white border px-2 py-1 rounded shadow-sm hover:bg-gray-50 flex items-center gap-1">
+                <LogIn className="w-3 h-3" /> Login
+              </button>
+            ) : (
+              <div className="flex items-center gap-2">
+                 {user?.photoURL && (
+                   <img
+                     src={user.photoURL}
+                     className="w-6 h-6 rounded-full border-2 border-gray-200"
+                     alt="User"
+                     referrerPolicy="no-referrer"
+                   />
+                 )}
+                 <button
+                   onClick={() => setShowSettings(true)}
+                   className="p-1 hover:bg-gray-200 rounded transition-colors"
+                   title="Settings"
+                 >
+                   <Settings className="w-4 h-4 text-gray-600 hover:text-blue-600" />
+                 </button>
+                 <button onClick={handleLogout} title="Logout">
+                   <LogOut className="w-4 h-4 text-red-400 hover:text-red-600" />
+                 </button>
+              </div>
+            )}
+          </div>
+
+          {/* Document Type Toggle */}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              onClick={() => setDocType('INVOICE')}
+              className={`py-2 rounded text-xs font-bold border transition-colors flex items-center justify-center gap-1.5 ${
+                docType === 'INVOICE'
+                  ? 'bg-blue-600 border-blue-600 text-white'
+                  : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" />
+              INVOICE
             </button>
-          ) : (
-            <div className="flex items-center gap-2">
-               {user?.photoURL && (
-                 <img
-                   src={user.photoURL}
-                   className="w-6 h-6 rounded-full border-2 border-gray-200"
-                   alt="User"
-                   referrerPolicy="no-referrer"
-                 />
-               )}
-               <button
-                 onClick={() => setShowSettings(true)}
-                 className="p-1 hover:bg-gray-200 rounded transition-colors"
-                 title="Settings"
-               >
-                 <Settings className="w-4 h-4 text-gray-600 hover:text-blue-600" />
-               </button>
-               <button onClick={handleLogout} title="Logout">
-                 <LogOut className="w-4 h-4 text-red-400 hover:text-red-600" />
-               </button>
-            </div>
-          )}
+            <button
+              onClick={() => setDocType('RECEIPT')}
+              className={`py-2 rounded text-xs font-bold border transition-colors flex items-center justify-center gap-1.5 ${
+                docType === 'RECEIPT'
+                  ? 'bg-green-600 border-green-600 text-white'
+                  : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+              }`}
+            >
+              <Receipt className="w-3.5 h-3.5" />
+              NOTA
+            </button>
+          </div>
         </div>
 
         {/* Scrollable Form Area */}
@@ -691,12 +1002,12 @@ const InvoiceGenerator = () => {
            {user && (
               <div className="space-y-2">
                 <button
-                  onClick={handleSaveToCloud}
+                  onClick={docType === 'INVOICE' ? handleSaveToCloud : handleSaveReceipt}
                   disabled={isLoading}
                   className="w-full bg-blue-600 hover:bg-blue-700 text-white py-2 px-4 rounded text-xs font-bold flex items-center justify-center gap-2 transition-colors shadow-sm"
                 >
                   {isLoading ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
-                  SIMPAN DATA
+                  SIMPAN {docType === 'INVOICE' ? 'INVOICE' : 'NOTA'}
                 </button>
                 <button
                   onClick={handleResetForm}
@@ -707,6 +1018,10 @@ const InvoiceGenerator = () => {
                 </button>
               </div>
            )}
+
+           {/* INVOICE FORM */}
+           {docType === 'INVOICE' && (
+             <>
 
            {/* Status & Info */}
            <div className="space-y-3 pb-4 border-b">
@@ -806,6 +1121,97 @@ const InvoiceGenerator = () => {
                 </div>
               ))}
            </div>
+           </>
+           )}
+
+           {/* RECEIPT FORM */}
+           {docType === 'RECEIPT' && (
+             <>
+           {/* Receipt Info */}
+           <div className="space-y-3 pb-4 border-b">
+              <label className="text-[10px] uppercase font-bold text-gray-400 tracking-wider">Informasi Nota</label>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                   <label className="text-[10px] text-gray-400 font-bold block mb-1">NO. NOTA</label>
+                   <input type="text" value={receiptData.number} onChange={(e) => setReceiptData({...receiptData, number: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs font-medium focus:ring-1 focus:ring-blue-500 outline-none" />
+                </div>
+                <div>
+                   <label className="text-[10px] text-gray-400 font-bold block mb-1">TANGGAL</label>
+                   <input type="date" value={receiptData.date} onChange={(e) => setReceiptData({...receiptData, date: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs font-medium focus:ring-1 focus:ring-blue-500 outline-none" />
+                </div>
+              </div>
+           </div>
+
+           {/* Received From */}
+           <div className="space-y-3 pb-4 border-b">
+              <label className="text-[10px] uppercase font-bold text-gray-400 tracking-wider">Diterima Dari</label>
+              <input type="text" placeholder="Nama Orang/Perusahaan" value={receiptData.receivedFrom} onChange={(e) => setReceiptData({...receiptData, receivedFrom: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none" />
+              <input type="text" placeholder="Nama Perusahaan (Opsional)" value={receiptData.company} onChange={(e) => setReceiptData({...receiptData, company: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none" />
+           </div>
+
+           {/* Payment Details */}
+           <div className="space-y-3 pb-4 border-b">
+              <label className="text-[10px] uppercase font-bold text-gray-400 tracking-wider">Detail Pembayaran</label>
+
+              <div>
+                 <label className="text-[10px] text-gray-400 font-bold block mb-1">JUMLAH UANG</label>
+                 <input type="number" placeholder="0" value={receiptData.amount} onChange={(e) => setReceiptData({...receiptData, amount: parseInt(e.target.value) || 0})} className="w-full p-2 bg-gray-50 border rounded text-xs font-medium focus:ring-1 focus:ring-blue-500 outline-none" />
+              </div>
+
+              <div>
+                 <label className="text-[10px] text-gray-400 font-bold block mb-1">METODE PEMBAYARAN</label>
+                 <select value={receiptData.paymentMethod} onChange={(e) => setReceiptData({...receiptData, paymentMethod: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs font-medium focus:ring-1 focus:ring-blue-500 outline-none">
+                   <option value="CASH">Tunai (Cash)</option>
+                   <option value="BANK_TRANSFER">Transfer Bank</option>
+                   <option value="CARD">Kartu Debit/Kredit</option>
+                   <option value="E_WALLET">E-Wallet</option>
+                   <option value="CHECK">Cek</option>
+                   <option value="OTHER">Lainnya</option>
+                 </select>
+              </div>
+
+              <div>
+                 <label className="text-[10px] text-gray-400 font-bold block mb-1">NO. REFERENSI/INVOICE (Opsional)</label>
+                 <input type="text" placeholder="Contoh: INV/2025/001" value={receiptData.referenceNumber} onChange={(e) => setReceiptData({...receiptData, referenceNumber: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none" />
+              </div>
+
+              <div>
+                 <label className="text-[10px] text-gray-400 font-bold block mb-1">UNTUK PEMBAYARAN</label>
+                 <textarea placeholder="Contoh: Pembayaran invoice INV/2025/001" value={receiptData.description} onChange={(e) => setReceiptData({...receiptData, description: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none h-16 resize-none" />
+              </div>
+
+              <div>
+                 <label className="text-[10px] text-gray-400 font-bold block mb-1">CATATAN (Opsional)</label>
+                 <textarea placeholder="Catatan tambahan..." value={receiptData.notes} onChange={(e) => setReceiptData({...receiptData, notes: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none h-16 resize-none" />
+              </div>
+           </div>
+
+           {/* Terbilang (Optional) */}
+           <div className="space-y-3 pb-4 border-b">
+              <div className="flex items-center justify-between">
+                <label className="text-[10px] uppercase font-bold text-gray-400 tracking-wider">Terbilang (Opsional)</label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={receiptData.showTerbilang}
+                    onChange={(e) => setReceiptData({...receiptData, showTerbilang: e.target.checked})}
+                    className="w-3 h-3 text-blue-600 rounded focus:ring-1 focus:ring-blue-500"
+                  />
+                  <span className="text-[9px] text-gray-500 font-medium">Tampilkan</span>
+                </label>
+              </div>
+              {receiptData.showTerbilang && (
+                <textarea
+                  placeholder="Contoh: Tiga juta lima ratus ribu rupiah"
+                  value={receiptData.terbilang}
+                  onChange={(e) => setReceiptData({...receiptData, terbilang: e.target.value})}
+                  className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none h-16 resize-none"
+                />
+              )}
+           </div>
+           </>
+           )}
         </div>
       </div>
       )}
@@ -819,6 +1225,7 @@ const InvoiceGenerator = () => {
         </button>
 
         {/* KERTAS INVOICE A4 */}
+        {docType === 'INVOICE' && (
         <div ref={invoiceRef} className="bg-white w-full max-w-[210mm] md:min-h-[297mm] shadow-xl p-8 md:p-12 relative text-sm leading-relaxed box-border mx-auto print:shadow-none">
           
           {/* Header Invoice */}
@@ -958,11 +1365,129 @@ const InvoiceGenerator = () => {
                 <p className="text-slate-800 font-bold text-xs mt-2">Berstudio Team</p>
             </div>
           </div>
-          
-          <div className="absolute bottom-2 left-0 w-full text-center print:hidden">
-             <span className="text-[10px] text-slate-300">Preview Layout</span>
-          </div>
+
         </div>
+        )}
+
+        {/* KERTAS NOTA PENERIMAAN A4 */}
+        {docType === 'RECEIPT' && (
+        <div ref={receiptRef} className="bg-white w-full max-w-[210mm] md:min-h-[297mm] shadow-xl p-8 md:p-12 relative text-sm leading-relaxed box-border mx-auto print:shadow-none">
+
+          {/* Header Receipt */}
+          <div className="flex flex-col md:flex-row justify-between items-start mb-10 gap-6">
+            <div className="order-2 md:order-1">
+              <h1 className="text-3xl font-extrabold text-green-700 tracking-tight mb-1">NOTA PENERIMAAN</h1>
+              <p className="text-slate-500 font-medium text-sm">#{receiptData.number}</p>
+              <div className="mt-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-bold border border-green-500 text-green-700 bg-green-50">
+                <CheckCircle className="w-3 h-3" />
+                PEMBAYARAN DITERIMA
+              </div>
+            </div>
+
+            {/* LOGO BERSTUDIO */}
+            <div className="text-right order-1 md:order-2">
+              <div className="mb-3 flex justify-end">
+                <div className="h-12 flex items-center justify-end">
+                  <img src="/bersite.png" alt="Berstudio Logo" className="h-8 w-auto object-contain mr-2 mb-3" />
+                    <div className="text-right">
+                        <h2 className="text-2xl font-black text-slate-800 tracking-tighter">berstudio.</h2>
+                        <p className="text-[10px] text-slate-400 uppercase tracking-widest">Digital Agency</p>
+                    </div>
+                </div>
+              </div>
+              <p className="text-slate-500 text-xs whitespace-pre-line">{seller.address}</p>
+              <p className="text-slate-500 text-xs whitespace-pre-line">{seller.phone}</p>
+              <p className="text-blue-600 text-xs font-medium">{seller.website}</p>
+            </div>
+          </div>
+
+          {/* Info Receipt */}
+          <div className="flex justify-between mb-10 border-t border-b border-gray-100 py-6">
+            <div className="w-1/2 pr-4">
+              <h3 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2">Diterima Dari:</h3>
+              <p className="font-bold text-slate-800 text-base">{receiptData.receivedFrom || 'Nama Penerima'}</p>
+              {receiptData.company && <p className="font-medium text-slate-600 text-sm">{receiptData.company}</p>}
+            </div>
+            <div className="w-1/2 text-right pl-4">
+              <div className="mb-2">
+                <h3 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Tanggal</h3>
+                <p className="font-medium text-slate-700 text-sm">{new Date(receiptData.date).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}</p>
+              </div>
+              {receiptData.referenceNumber && (
+                <div>
+                  <h3 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">No. Referensi</h3>
+                  <p className="font-medium text-slate-700 text-sm">{receiptData.referenceNumber}</p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Payment Details Box */}
+          <div className="mb-8 bg-green-50 border-2 border-green-200 rounded-lg p-6">
+            <div className="mb-6">
+              <h3 className="text-[10px] font-bold text-green-600 uppercase tracking-wider mb-3">Detail Pembayaran</h3>
+
+              <div className="grid grid-cols-2 gap-4 mb-4">
+                <div>
+                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">Metode Pembayaran</p>
+                  <p className="font-bold text-slate-800 text-sm">
+                    {receiptData.paymentMethod === 'CASH' && 'Tunai (Cash)'}
+                    {receiptData.paymentMethod === 'BANK_TRANSFER' && 'Transfer Bank'}
+                    {receiptData.paymentMethod === 'CARD' && 'Kartu Debit/Kredit'}
+                    {receiptData.paymentMethod === 'E_WALLET' && 'E-Wallet'}
+                    {receiptData.paymentMethod === 'CHECK' && 'Cek'}
+                    {receiptData.paymentMethod === 'OTHER' && 'Lainnya'}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">Jumlah Diterima</p>
+                  <p className="font-black text-green-700 text-2xl">{formatRupiah(receiptData.amount)}</p>
+                </div>
+              </div>
+
+              {receiptData.description && (
+                <div className="pt-4 border-t border-green-200">
+                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">Untuk Pembayaran</p>
+                  <p className="text-slate-700 text-sm whitespace-pre-line">{receiptData.description}</p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Terbilang - Optional */}
+          {receiptData.showTerbilang && receiptData.terbilang && (
+            <div className="mb-8 p-4 bg-slate-50 border border-slate-200 rounded">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">Terbilang</p>
+              <p className="text-slate-700 text-sm italic">#{' '}{receiptData.terbilang}{' '}#</p>
+            </div>
+          )}
+
+          {/* Notes (if any) */}
+          {receiptData.notes && (
+            <div className="mb-8">
+              <h3 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2">Catatan</h3>
+              <p className="text-slate-600 text-sm whitespace-pre-line">{receiptData.notes}</p>
+            </div>
+          )}
+
+          {/* Signature Area - Only Sender */}
+          <div className="mt-12 flex justify-end">
+            <div className="text-center">
+              <p className="text-xs text-slate-500 mb-2">Penyerah</p>
+              {settings.signatureImage && (
+                <div className="mb-2 flex justify-center">
+                  <img src={settings.signatureImage} alt="Signature" className="h-32 w-auto object-contain" />
+                </div>
+              )}
+              <div className="border-t border-slate-300 pt-2 w-40">
+                <p className="text-sm font-medium text-slate-700">{settings.signatureName || 'Berka Aldizar'}</p>
+                <p className="text-xs text-slate-500 mt-1">Berstudio Team</p>
+              </div>
+            </div>
+          </div>
+
+        </div>
+        )}
       </div>
 
       {/* --- KOLOM 3: RIWAYAT (KANAN) atau EDITOR (saat edit mode) --- */}
@@ -972,12 +1497,15 @@ const InvoiceGenerator = () => {
           <div className="p-4 border-b border-gray-200 bg-blue-50 flex justify-between items-center shrink-0">
             <h2 className="font-bold text-gray-800 flex items-center gap-2 text-sm">
               <Edit className="w-4 h-4 text-blue-600" />
-              Edit Invoice
+              Edit {editingReceiptId ? 'Nota' : 'Invoice'}
             </h2>
             <span className="text-[10px] bg-blue-600 text-white px-2 py-1 rounded font-bold">EDITING</span>
           </div>
 
           <div className="flex-1 overflow-y-auto p-5 space-y-6">
+             {/* Show Invoice Edit Form or Receipt Edit Form */}
+             {editingInvoiceId && (
+               <>
              {/* Status & Info */}
              <div className="space-y-3 pb-4 border-b">
                 <label className="text-[10px] uppercase font-bold text-gray-400 tracking-wider">Status Pembayaran</label>
@@ -1060,6 +1588,97 @@ const InvoiceGenerator = () => {
                   </div>
                 ))}
              </div>
+             </>
+             )}
+
+             {/* RECEIPT EDIT FORM */}
+             {editingReceiptId && (
+               <>
+             {/* Receipt Info */}
+             <div className="space-y-3 pb-4 border-b">
+                <label className="text-[10px] uppercase font-bold text-gray-400 tracking-wider">Informasi Nota</label>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                     <label className="text-[10px] text-gray-400 font-bold block mb-1">NO. NOTA</label>
+                     <input type="text" value={receiptData.number} onChange={(e) => setReceiptData({...receiptData, number: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs font-medium focus:ring-1 focus:ring-blue-500 outline-none" />
+                  </div>
+                  <div>
+                     <label className="text-[10px] text-gray-400 font-bold block mb-1">TANGGAL</label>
+                     <input type="date" value={receiptData.date} onChange={(e) => setReceiptData({...receiptData, date: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs font-medium focus:ring-1 focus:ring-blue-500 outline-none" />
+                  </div>
+                </div>
+             </div>
+
+             {/* Received From */}
+             <div className="space-y-3 pb-4 border-b">
+                <label className="text-[10px] uppercase font-bold text-gray-400 tracking-wider">Diterima Dari</label>
+                <input type="text" placeholder="Nama Orang/Perusahaan" value={receiptData.receivedFrom} onChange={(e) => setReceiptData({...receiptData, receivedFrom: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none" />
+                <input type="text" placeholder="Nama Perusahaan (Opsional)" value={receiptData.company} onChange={(e) => setReceiptData({...receiptData, company: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none" />
+             </div>
+
+             {/* Payment Details */}
+             <div className="space-y-3 pb-4 border-b">
+                <label className="text-[10px] uppercase font-bold text-gray-400 tracking-wider">Detail Pembayaran</label>
+
+                <div>
+                   <label className="text-[10px] text-gray-400 font-bold block mb-1">JUMLAH UANG</label>
+                   <input type="number" placeholder="0" value={receiptData.amount} onChange={(e) => setReceiptData({...receiptData, amount: parseInt(e.target.value) || 0})} className="w-full p-2 bg-gray-50 border rounded text-xs font-medium focus:ring-1 focus:ring-blue-500 outline-none" />
+                </div>
+
+                <div>
+                   <label className="text-[10px] text-gray-400 font-bold block mb-1">METODE PEMBAYARAN</label>
+                   <select value={receiptData.paymentMethod} onChange={(e) => setReceiptData({...receiptData, paymentMethod: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs font-medium focus:ring-1 focus:ring-blue-500 outline-none">
+                     <option value="CASH">Tunai (Cash)</option>
+                     <option value="BANK_TRANSFER">Transfer Bank</option>
+                     <option value="CARD">Kartu Debit/Kredit</option>
+                     <option value="E_WALLET">E-Wallet</option>
+                     <option value="CHECK">Cek</option>
+                     <option value="OTHER">Lainnya</option>
+                   </select>
+                </div>
+
+                <div>
+                   <label className="text-[10px] text-gray-400 font-bold block mb-1">NO. REFERENSI/INVOICE</label>
+                   <input type="text" placeholder="Contoh: INV/2025/001" value={receiptData.referenceNumber} onChange={(e) => setReceiptData({...receiptData, referenceNumber: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none" />
+                </div>
+
+                <div>
+                   <label className="text-[10px] text-gray-400 font-bold block mb-1">UNTUK PEMBAYARAN</label>
+                   <textarea placeholder="Contoh: Pembayaran invoice INV/2025/001" value={receiptData.description} onChange={(e) => setReceiptData({...receiptData, description: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none h-16 resize-none" />
+                </div>
+
+                <div>
+                   <label className="text-[10px] text-gray-400 font-bold block mb-1">CATATAN</label>
+                   <textarea placeholder="Catatan tambahan..." value={receiptData.notes} onChange={(e) => setReceiptData({...receiptData, notes: e.target.value})} className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none h-16 resize-none" />
+                </div>
+             </div>
+
+             {/* Terbilang (Optional) */}
+             <div className="space-y-3 pb-4 border-b">
+                <div className="flex items-center justify-between">
+                  <label className="text-[10px] uppercase font-bold text-gray-400 tracking-wider">Terbilang</label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={receiptData.showTerbilang}
+                      onChange={(e) => setReceiptData({...receiptData, showTerbilang: e.target.checked})}
+                      className="w-3 h-3 text-blue-600 rounded focus:ring-1 focus:ring-blue-500"
+                    />
+                    <span className="text-[9px] text-gray-500 font-medium">Tampilkan</span>
+                  </label>
+                </div>
+                {receiptData.showTerbilang && (
+                  <textarea
+                    placeholder="Contoh: Tiga juta lima ratus ribu rupiah"
+                    value={receiptData.terbilang}
+                    onChange={(e) => setReceiptData({...receiptData, terbilang: e.target.value})}
+                    className="w-full p-2 bg-gray-50 border rounded text-xs focus:ring-1 focus:ring-blue-500 outline-none h-16 resize-none"
+                  />
+                )}
+             </div>
+             </>
+             )}
           </div>
         </div>
       ) : (
@@ -1068,24 +1687,49 @@ const InvoiceGenerator = () => {
         <div className="p-4 border-b border-gray-200 bg-gray-50 shrink-0">
           <h2 className="font-bold text-gray-800 flex items-center gap-2 text-sm mb-3">
             <History className="w-4 h-4 text-orange-500" />
-            Riwayat Invoice
+            Riwayat
           </h2>
 
-          {user && savedInvoices.length > 0 && (
+          {/* History Tabs */}
+          <div className="grid grid-cols-2 gap-2 mb-3">
+            <button
+              onClick={() => setHistoryTab('INVOICE')}
+              className={`py-1.5 rounded text-xs font-bold border transition-colors ${
+                historyTab === 'INVOICE'
+                  ? 'bg-blue-600 border-blue-600 text-white'
+                  : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+              }`}
+            >
+              INVOICE
+            </button>
+            <button
+              onClick={() => setHistoryTab('RECEIPT')}
+              className={`py-1.5 rounded text-xs font-bold border transition-colors ${
+                historyTab === 'RECEIPT'
+                  ? 'bg-green-600 border-green-600 text-white'
+                  : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+              }`}
+            >
+              NOTA
+            </button>
+          </div>
+
+          {user && ((historyTab === 'INVOICE' && savedInvoices.length > 0) || (historyTab === 'RECEIPT' && savedReceipts.length > 0)) && (
             <div className="space-y-2">
               {/* Search Input */}
               <div className="relative">
                 <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-gray-400" />
                 <input
                   type="text"
-                  placeholder="Cari invoice..."
+                  placeholder={historyTab === 'INVOICE' ? 'Cari invoice...' : 'Cari nota...'}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   className="w-full pl-7 pr-2 py-1.5 text-[11px] border border-gray-200 rounded focus:ring-1 focus:ring-blue-500 outline-none"
                 />
               </div>
 
-              {/* Filter Status */}
+              {/* Filter Status - Only for invoices */}
+              {historyTab === 'INVOICE' && (
               <div className="grid grid-cols-2 gap-1">
                 <button
                   onClick={() => setFilterStatus('ALL')}
@@ -1128,6 +1772,7 @@ const InvoiceGenerator = () => {
                   BELUM
                 </button>
               </div>
+              )}
             </div>
           )}
         </div>
@@ -1137,15 +1782,23 @@ const InvoiceGenerator = () => {
              <div className="text-center py-8 px-4 bg-gray-50 rounded border border-dashed text-gray-400 text-xs">
                 Login untuk melihat riwayat tersimpan.
              </div>
-          ) : savedInvoices.length === 0 ? (
+          ) : historyTab === 'INVOICE' && savedInvoices.length === 0 ? (
              <div className="text-center py-8 text-gray-400 text-xs italic">
-                Belum ada data.
+                Belum ada invoice.
              </div>
-          ) : filteredInvoices.length === 0 ? (
+          ) : historyTab === 'RECEIPT' && savedReceipts.length === 0 ? (
              <div className="text-center py-8 text-gray-400 text-xs italic">
-                Tidak ada hasil yang cocok.
+                Belum ada nota penerimaan.
              </div>
-          ) : (
+          ) : historyTab === 'INVOICE' && filteredInvoices.length === 0 ? (
+             <div className="text-center py-8 text-gray-400 text-xs italic">
+                Tidak ada invoice yang cocok.
+             </div>
+          ) : historyTab === 'RECEIPT' && filteredReceipts.length === 0 ? (
+             <div className="text-center py-8 text-gray-400 text-xs italic">
+                Tidak ada nota yang cocok.
+             </div>
+          ) : historyTab === 'INVOICE' ? (
              filteredInvoices.map((inv) => (
                 <div
                   key={inv.id}
@@ -1212,6 +1865,16 @@ const InvoiceGenerator = () => {
 
                   <div className="pt-2 border-t border-gray-50 flex justify-between items-center">
                       <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          createReceiptFromInvoice(inv);
+                        }}
+                        className="text-gray-400 hover:text-green-600 p-1 rounded hover:bg-green-50 transition-colors"
+                        title="Buat Nota dari Invoice Ini"
+                      >
+                        <Receipt className="w-3 h-3" />
+                      </button>
+                      <button
                         onClick={(e) => handleEditInvoice(e, inv)}
                         className="text-gray-400 hover:text-blue-600 p-1 rounded hover:bg-blue-50 transition-colors"
                         title="Edit Invoice"
@@ -1222,6 +1885,60 @@ const InvoiceGenerator = () => {
                         onClick={(e) => handleDeleteHistory(e, inv.id)}
                         className="text-gray-300 hover:text-red-500 p-1 rounded hover:bg-red-50 transition-colors"
                         title="Hapus Invoice"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                  </div>
+                </div>
+             ))
+          ) : (
+             filteredReceipts.map((rcp) => (
+                <div
+                  key={rcp.id}
+                  onClick={() => loadReceipt(rcp)}
+                  className="bg-white border border-gray-200 hover:border-green-400 p-3 rounded cursor-pointer transition-all shadow-sm hover:shadow-md group"
+                >
+                  <div className="flex justify-between items-start mb-1">
+                    <span className="font-bold text-gray-700 text-xs truncate max-w-[150px]">{rcp.receivedFrom || 'Tanpa Nama'}</span>
+                    <span className="text-[9px] px-1.5 py-0.5 rounded font-bold bg-green-100 text-green-700">
+                      {formatRupiah(rcp.amount)}
+                    </span>
+                  </div>
+                  {rcp.company && (
+                    <p className="text-[10px] text-gray-500 font-medium mb-1 truncate">{rcp.company}</p>
+                  )}
+                  <div className="text-[10px] text-gray-500 flex justify-between mb-2">
+                    <span>{rcp.number}</span>
+                    <span>{rcp.date}</span>
+                  </div>
+
+                  {rcp.referenceNumber && (
+                    <div className="mb-2 text-[9px] text-blue-600 bg-blue-50 px-2 py-1 rounded">
+                      Ref: {rcp.referenceNumber}
+                    </div>
+                  )}
+
+                  <div className="mb-2 text-[9px] text-gray-600 bg-gray-50 px-2 py-1 rounded">
+                    {rcp.paymentMethod === 'CASH' && 'Tunai'}
+                    {rcp.paymentMethod === 'BANK_TRANSFER' && 'Transfer Bank'}
+                    {rcp.paymentMethod === 'CARD' && 'Kartu'}
+                    {rcp.paymentMethod === 'E_WALLET' && 'E-Wallet'}
+                    {rcp.paymentMethod === 'CHECK' && 'Cek'}
+                    {rcp.paymentMethod === 'OTHER' && 'Lainnya'}
+                  </div>
+
+                  <div className="pt-2 border-t border-gray-50 flex justify-between items-center">
+                      <button
+                        onClick={(e) => handleEditReceipt(e, rcp)}
+                        className="text-gray-400 hover:text-green-600 p-1 rounded hover:bg-green-50 transition-colors"
+                        title="Edit Nota"
+                      >
+                        <Edit className="w-3 h-3" />
+                      </button>
+                      <button
+                        onClick={(e) => handleDeleteReceipt(e, rcp.id)}
+                        className="text-gray-300 hover:text-red-500 p-1 rounded hover:bg-red-50 transition-colors"
+                        title="Hapus Nota"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
@@ -1326,6 +2043,43 @@ const InvoiceGenerator = () => {
                     placeholder="Contoh: Terima kasih atas kerjasamanya."
                   />
                   <p className="text-[10px] text-gray-400 mt-1">Catatan ini akan muncul di footer invoice</p>
+                </div>
+              </div>
+
+              {/* Signature Settings for Receipt */}
+              <div className="space-y-3">
+                <h3 className="text-sm font-bold text-gray-700 uppercase tracking-wider">
+                  Tanda Tangan Nota Penerimaan
+                </h3>
+
+                <div>
+                  <label className="text-xs text-gray-500 font-medium block mb-1">Nama Penandatangan</label>
+                  <input
+                    type="text"
+                    value={settings.signatureName}
+                    onChange={(e) => setSettings({...settings, signatureName: e.target.value})}
+                    className="w-full p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                    placeholder="Contoh: Berka Aldizar"
+                  />
+                  <p className="text-[10px] text-gray-400 mt-1">Nama yang akan muncul di bagian tanda tangan nota</p>
+                </div>
+
+                <div>
+                  <label className="text-xs text-gray-500 font-medium block mb-1">URL Foto Tanda Tangan</label>
+                  <input
+                    type="text"
+                    value={settings.signatureImage}
+                    onChange={(e) => setSettings({...settings, signatureImage: e.target.value})}
+                    className="w-full p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                    placeholder="https://example.com/signature.png"
+                  />
+                  <p className="text-[10px] text-gray-400 mt-1">Upload foto tanda tangan ke hosting (seperti Imgur, Cloudinary) dan paste URL-nya di sini</p>
+                  {settings.signatureImage && (
+                    <div className="mt-2 p-2 bg-gray-50 rounded border border-gray-200">
+                      <p className="text-[10px] text-gray-500 mb-2">Preview:</p>
+                      <img src={settings.signatureImage} alt="Signature Preview" className="h-16 w-auto object-contain bg-white border border-gray-300 rounded p-2" onError={(e) => {e.target.style.display = 'none'}} />
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
